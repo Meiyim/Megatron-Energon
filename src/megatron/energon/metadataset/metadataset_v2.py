@@ -181,7 +181,7 @@ class SubsetRatioMixin:
 
 @edataclass
 class DatasetReference(SubsetRatioMixin, DatasetLoaderInterface):
-    path: Union[str, EPath, List[Union[str, EPath]]]
+    path: Union[str, EPath, List[Union[str, EPath, Dict[str, Any]]]]
 
     split_part: Optional[str] = None
     subflavors: Optional[Dict[str, Any]] = None
