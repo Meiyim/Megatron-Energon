@@ -83,10 +83,23 @@ class IJsonlReader(ABC):
         if self.sample_filter is not None and not self.sample_filter(key):
             return None
 
-        if self.ijsonl_file is None:
-            self.ijsonl_file = IJsonlFile(self.jsonl_path.open("rb"))
-
-        json_data = self.ijsonl_file.next(sample_pointer.byte_offset, sample_pointer.byte_size)
+        json_data = None
+        for attempt in range(2):
+            if self.ijsonl_file is None:
+                self.ijsonl_file = IJsonlFile(self.jsonl_path.open("rb"))
+            try:
+                json_data = self.ijsonl_file.next(
+                    sample_pointer.byte_offset, sample_pointer.byte_size
+                )
+                break
+            except (EOFError, OSError):
+                try:
+                    self.ijsonl_file.close()
+                except Exception:
+                    pass
+                self.ijsonl_file = None
+                if attempt == 1:
+                    raise
         if json_data is None:
             return None
 
@@ -113,6 +126,7 @@ class IJsonlReader(ABC):
         assert isinstance(idx, (int, str)), f"Invalid argument type for __getitem__: {type(idx)}"
         full_entry_name = False
         if isinstance(idx, str):
+            num_idx = idx
             if idx.endswith(".json"):
                 num_idx = idx.removesuffix(".json")
                 full_entry_name = True
@@ -120,6 +134,9 @@ class IJsonlReader(ABC):
                 idx = int(num_idx)
             except ValueError:
                 raise ValueError(f"Invalid JSONL sample key: {idx}")
+
+        if idx < 0 or idx >= len(self):
+            raise IndexError(f"Index out of bounds: {idx}")
 
         byte_offset, byte_size = self.cached_offset_reader.get_ijsonl_byte_offset(idx)
         sample: FilteredSample | None = self._get_item_by_sample_pointer(
@@ -150,7 +167,7 @@ class IJsonlReader(ABC):
             for sample_idx, byte_offset in enumerate(ijsonl_index_reader):
                 if last_byte_offset == byte_offset:
                     continue
-                yield str(sample_idx), byte_offset - last_byte_offset, 0
+                yield str(sample_idx - 1), byte_offset - last_byte_offset, 0
                 last_byte_offset = byte_offset
 
     def list_all_sample_parts(self) -> Generator[Tuple[str, int, int], None, None]:
@@ -164,7 +181,7 @@ class IJsonlReader(ABC):
             for sample_idx, byte_offset in enumerate(ijsonl_index_reader):
                 if last_byte_offset == byte_offset:
                     continue
-                yield f"{sample_idx}.json", byte_offset - last_byte_offset, 0
+                yield f"{sample_idx - 1}.json", byte_offset - last_byte_offset, 0
                 last_byte_offset = byte_offset
 
     def list_sample_parts(self, sample_key: str) -> Generator[Tuple[str, int, int], None, None]:
@@ -190,6 +207,7 @@ class IJsonlReader(ABC):
     def close(self):
         if self.ijsonl_file is not None:
             self.ijsonl_file.close()
+            self.ijsonl_file = None
         self.cached_offset_reader.close()
 
 
@@ -254,10 +272,13 @@ class ShardInfosIJsonlReader:
         if len(self._readers) >= self.index_cache_size:
             _, oldest = self._readers.popitem(last=False)
             oldest.close()
+        # Share the index cache budget across active shards so a directory with fewer
+        # shards than parallel_shard_iters doesn't thrash a 1-slot index cache per sample.
+        per_shard_idx_cache = max(1, min(16, self.index_cache_size // max(1, len(self.shard_infos))))
         reader = IJsonlReader(
             self.shard_infos[shard_idx].path,
             sample_filter=self.sample_filter,
-            index_cache_size=1,
+            index_cache_size=per_shard_idx_cache,
         )
         self._readers[shard_idx] = reader
         return reader

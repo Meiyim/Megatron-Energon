@@ -28,18 +28,37 @@ class IJsonlSamplePointer:
 class IJsonlIndexReader:
     def __init__(self, jsonl_path: Union[EPath, str]):
         jsonl_path = EPath(jsonl_path)
-        index_path = jsonl_path.with_suffix(IJSONL_SUFFIX)
-        self._length = index_path.size() // 8
-        self.ijsonl = index_path.open("rb")
+        self.index_path = jsonl_path.with_suffix(IJSONL_SUFFIX)
+        idx_size = self.index_path.size()
+        if idx_size % 8 != 0 or idx_size < 8:
+            raise ValueError(
+                f"Corrupted JSONL index {self.index_path}: size={idx_size} is not a positive multiple of 8"
+            )
+        self._length = idx_size // 8
+        self.ijsonl = self.index_path.open("rb")
 
     def __getitem__(self, index: int) -> int:
         if index >= self._length or index < 0:
             raise IndexError(f"Index {index} out of range")
 
-        if self.ijsonl.tell() != 8 * index:
-            self.ijsonl.seek(8 * index)
-
-        return struct.unpack("Q", self.ijsonl.read(8))[0]
+        for attempt in range(2):
+            try:
+                if self.ijsonl.tell() != 8 * index:
+                    self.ijsonl.seek(8 * index)
+                raw = self.ijsonl.read(8)
+                if len(raw) != 8:
+                    raise EOFError(
+                        f"Short read on index {self.index_path} at entry {index}: got {len(raw)} bytes"
+                    )
+                return struct.unpack("<Q", raw)[0]
+            except (EOFError, OSError, struct.error):
+                if attempt == 1:
+                    raise
+                try:
+                    self.ijsonl.close()
+                except Exception:
+                    pass
+                self.ijsonl = self.index_path.open("rb")
 
     def __iter__(self) -> Generator[int, None, None]:
         self.ijsonl.seek(0)
@@ -48,7 +67,7 @@ class IJsonlIndexReader:
             if len(raw) == 0:
                 break
             assert len(raw) == 8
-            yield struct.unpack("Q", raw)[0]
+            yield struct.unpack("<Q", raw)[0]
 
     def __len__(self) -> int:
         return self._length
@@ -64,7 +83,13 @@ class IJsonlIndexReader:
 
     @staticmethod
     def count_samples(jsonl_path: EPath | str) -> int:
-        return EPath(jsonl_path).with_suffix(IJSONL_SUFFIX).size() // 8 - 1
+        idx_path = EPath(jsonl_path).with_suffix(IJSONL_SUFFIX)
+        idx_size = idx_path.size()
+        if idx_size % 8 != 0 or idx_size < 8:
+            raise ValueError(
+                f"Corrupted JSONL index {idx_path}: size={idx_size} is not a positive multiple of 8"
+            )
+        return idx_size // 8 - 1
 
     @staticmethod
     def size(jsonl_path: EPath) -> int:
@@ -74,13 +99,18 @@ class IJsonlIndexReader:
 
 class IJsonlIndexWriter:
     def __init__(self, jsonl_path: EPath):
+        import os
+        import uuid
+
         self.jsonl_path = jsonl_path
         self.final_name = jsonl_path.with_suffix(IJSONL_SUFFIX)
-        self.tmp_name = jsonl_path.with_suffix(IJSONL_SUFFIX + ".tmp")
+        self.tmp_name = jsonl_path.with_suffix(
+            f"{IJSONL_SUFFIX}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
         self.ijsonl = self.tmp_name.open("wb")
 
     def append(self, offset: int):
-        self.ijsonl.write(struct.pack("Q", offset))
+        self.ijsonl.write(struct.pack("<Q", offset))
 
     def close(self, finalize: bool = True):
         self.ijsonl.close()
@@ -287,7 +317,21 @@ class IJsonlFile:
             assert size > 0, "Size must contain at least the line terminator and a json object"
             data = self.fileobj.read(size)
             if data == b"":
-                return None
+                raise EOFError(
+                    f"Unexpected EOF from JSONL stream: expected {size} bytes, got 0"
+                )
+            if len(data) < size:
+                chunks = [data]
+                remaining = size - len(data)
+                while remaining > 0:
+                    chunk = self.fileobj.read(remaining)
+                    if not chunk:
+                        raise EOFError(
+                            f"Short read from JSONL stream: expected {size} bytes, got {size - remaining}"
+                        )
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                data = b"".join(chunks)
             return data
 
     def __iter__(self) -> Generator[bytes, None, None]:

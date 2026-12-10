@@ -13,6 +13,9 @@ from typing import Generator, Mapping
 from megatron.energon.epathlib import EPath
 
 
+_ALLOWED_ITEM_KEYS = frozenset({"path", "tag"})
+
+
 def item_path(item):
     """The path of an inline-list source item, dropping any display tag.
 
@@ -21,7 +24,18 @@ def item_path(item):
     the source resolves to. (A 2-element ``[path, tag]`` tuple is NOT accepted: it
     is ambiguous with a two-path list.)
     """
-    return item["path"] if isinstance(item, Mapping) else item
+    if isinstance(item, Mapping):
+        if "path" not in item:
+            raise ValueError(f"Inline path mapping is missing required key 'path': {dict(item)!r}")
+        extra = set(item.keys()) - _ALLOWED_ITEM_KEYS
+        if extra:
+            raise ValueError(
+                f"Unsupported key(s) {sorted(extra)} in inline path item {dict(item)!r}; "
+                "only 'path' and optional 'tag' are allowed here (put 'subflavors'/'weight' "
+                "on the parent dataset entry instead)."
+            )
+        return item["path"]
+    return item
 
 
 def _is_jsonl(path: EPath) -> bool:
@@ -65,6 +79,8 @@ def resolve_jsonl_shards(path) -> list[EPath]:
         it = item_path(it)
         p = it if isinstance(it, EPath) else EPath(str(it))
         shards = [p] if p.name.endswith(".jsonl") else list_jsonl_shards(p)
+        if not shards and isinstance(path, (list, tuple)):
+            raise ValueError(f"Inline-list entry {p} resolved to 0 *.jsonl shards")
         for s in shards:
             # Dedup (first-occurrence order): overlapping items (a dir plus a file
             # under it, or a dir listed twice) must not read the same shard twice,

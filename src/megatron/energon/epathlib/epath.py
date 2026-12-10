@@ -230,25 +230,33 @@ class EPath:
             return
 
         # Fallback for MSC S3 paths: use list_recursive + fnmatch
-        # Strip leading '/' from internal path for MSC prefix
+        # Strip leading '/' and enforce trailing '/' so sibling prefixes (e.g. train vs train_v2) don't match.
         prefix = self._internal_str_path.lstrip("/")
+        if prefix and not prefix.endswith("/"):
+            prefix = prefix + "/"
         pat = pattern.replace("**/", "").replace("**", "")  # simplify for flat S3
         try:
             for obj in self.fs.list_recursive(prefix):
-                name = PurePosixPath(obj.key).name
+                key = obj.key.lstrip("/")
+                if prefix and not key.startswith(prefix):
+                    continue
+                name = PurePosixPath(key).name
                 if fnmatch.fnmatch(name, pat.lstrip("/")):
                     new_path = EPath(self)
                     new_path.internal_path = self._resolve(
-                        PurePosixPath("/" + obj.key)
+                        PurePosixPath("/" + key)
                     )
                     yield new_path
         except Exception:
             for obj in self.fs.list(prefix):
-                name = PurePosixPath(obj.key).name
+                key = obj.key.lstrip("/")
+                if prefix and not key.startswith(prefix):
+                    continue
+                name = PurePosixPath(key).name
                 if fnmatch.fnmatch(name, pat.lstrip("/")):
                     new_path = EPath(self)
                     new_path.internal_path = self._resolve(
-                        PurePosixPath("/" + obj.key)
+                        PurePosixPath("/" + key)
                     )
                     yield new_path
 

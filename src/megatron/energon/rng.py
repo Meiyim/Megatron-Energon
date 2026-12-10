@@ -63,7 +63,11 @@ class WorkerRng(Savable):
             # 10 even on CPU.
             cdf = torch.cumsum(probs, dim=0)
             val = torch.rand(1, generator=self.rng) * cdf[-1]
-            return torch.searchsorted(cdf, val).item()
+            idx = int(torch.searchsorted(cdf, val, right=True).item())
+            if idx >= len(probs) or probs[idx] <= 0:
+                nonzero = torch.nonzero(probs > 0, as_tuple=False)
+                idx = int(nonzero[-1].item()) if len(nonzero) > 0 else len(probs) - 1
+            return idx
 
     def choice(self, l: List[T], probs: Optional[torch.Tensor] = None) -> T:
         if probs is None:

@@ -26,47 +26,57 @@ Each cached function adds ~3 lines; all cached values are plain Python objects
 (bool / dict / enum) so the broadcast is cheap and fully picklable.
 """
 
+import threading
 from typing import Any, Dict, Optional, Tuple
 
 
 class MetadataCache:
-    """Simple namespace→key→value cache with enable / disable lifecycle."""
+    """Thread-safe namespace→key→value cache with enable / disable lifecycle."""
 
-    __slots__ = ("_data",)
+    __slots__ = ("_data", "_lock")
 
     def __init__(self) -> None:
         self._data: Optional[Dict[str, Dict[str, Any]]] = None
+        self._lock = threading.Lock()
 
     # -- lifecycle -----------------------------------------------------------
 
     @property
     def active(self) -> bool:
-        return self._data is not None
+        with self._lock:
+            return self._data is not None
 
     def enable(self, data: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
-        self._data = data if data is not None else {}
+        with self._lock:
+            self._data = data if data is not None else {}
 
     def disable(self) -> None:
-        self._data = None
+        with self._lock:
+            self._data = None
 
     def export(self) -> Optional[Dict[str, Dict[str, Any]]]:
-        return self._data
+        with self._lock:
+            if self._data is None:
+                return None
+            return {ns: dict(entries) for ns, entries in self._data.items()}
 
     # -- get / put -----------------------------------------------------------
 
     def get(self, namespace: str, key: str) -> Tuple[Any, bool]:
         """Return ``(value, True)`` on hit, ``(None, False)`` on miss."""
-        if self._data is None:
+        with self._lock:
+            if self._data is None:
+                return None, False
+            ns = self._data.get(namespace)
+            if ns is not None and key in ns:
+                return ns[key], True
             return None, False
-        ns = self._data.get(namespace)
-        if ns is not None and key in ns:
-            return ns[key], True
-        return None, False
 
     def put(self, namespace: str, key: str, value: Any) -> None:
-        if self._data is None:
-            return
-        self._data.setdefault(namespace, {})[key] = value
+        with self._lock:
+            if self._data is None:
+                return
+            self._data.setdefault(namespace, {})[key] = value
 
 
 # Module-level singleton — imported by metadata.py / eyaml.py / dataset_config.py

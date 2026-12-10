@@ -298,12 +298,26 @@ def _get_dataset_path(ds) -> Optional[str]:
     Recursively locate a dataset's path identifier, traversing wrapper layers.
     Used by BlendDataset incremental-resume to build path-to-state maps.
     """
-    if hasattr(ds, "path"):
+    if hasattr(ds, "path") and ds.path is not None:
         return str(ds.path)
     if hasattr(ds, "join_readers") and ds.join_readers:
         reader = ds.join_readers[0]
         if hasattr(reader, "tar_filepaths") and reader.tar_filepaths:
             return os.path.dirname(str(reader.tar_filepaths[0]))
+        if hasattr(reader, "jsonl_path") and reader.jsonl_path is not None:
+            return str(reader.jsonl_path)
+        if hasattr(reader, "shard_infos") and reader.shard_infos:
+            if len(reader.shard_infos) == 1:
+                return str(reader.shard_infos[0].path)
+            base = str(reader.base_path) if getattr(reader, "base_path", None) is not None else ""
+            # Include a short digest of the exact shard path list so two inline-list
+            # sources sharing a common parent directory remain distinct.
+            import hashlib
+
+            digest = hashlib.sha1(
+                "\0".join(str(si.path) for si in reader.shard_infos).encode("utf-8")
+            ).hexdigest()[:12]
+            return f"{base}#shards={digest}" if base else f"shards={digest}"
     if hasattr(ds, "datasets") and ds.datasets:
         for sub_ds in ds.datasets:
             path = _get_dataset_path(sub_ds)

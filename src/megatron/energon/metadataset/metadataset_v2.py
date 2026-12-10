@@ -120,6 +120,8 @@ class Subset:
         else:
             assert isinstance(start, float), "Range start must be a float if it's not an integer"
             assert isinstance(end, float) or end is None, "End must be a float if start is a float"
+            if end is None:
+                end = 1.0
             assert 0 <= start <= 1, "Start must be between 0 and 1"
             assert 0 <= end <= 1, "End must be between 0 and 1"
             assert start <= end, "Start must be less than end"
@@ -143,7 +145,7 @@ class Subset:
         """
 
         assert parent_subset is None or parent_subset.absolute_range is None, (
-            f"Cannot merge absolute subset ranges. Absolute ranges are only allowed for a leaf dataset. {self.absolute_range=} {self.range=}"
+            f"Cannot merge absolute subset ranges. Absolute ranges are only allowed for a leaf dataset. {parent_subset.absolute_range=} {self.range=}"
         )
         my_subset = self.as_dataset_subset()
         if parent_subset is None or parent_subset.range is None:
@@ -494,6 +496,14 @@ class MetadatasetBlend(DatasetLoaderInterface, SubsetRatioMixin):
         **kwargs,
     ) -> LoadedDatasetList:
         subset = self._get_subset(subset)
+        if not self.blend:
+            raise ValueError("MetadatasetBlend cannot be empty")
+        import math
+
+        if any(not math.isfinite(d.weight) or d.weight <= 0 for d in self.blend):
+            raise ValueError(
+                f"All blend weights must be finite and > 0, got {[d.weight for d in self.blend]}"
+            )
         sum_weight = sum(dataset.weight for dataset in self.blend)
 
         def _load_one(idx, dataset):

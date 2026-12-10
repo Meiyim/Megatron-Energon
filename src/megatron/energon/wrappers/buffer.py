@@ -115,6 +115,7 @@ class SavableSampleBuffer(BaseWrapperDataset[T_sample, T_sample], Generic[T_samp
         # Just restore the own state
         SavableDataset.restore_state(self, state)
 
+        self._buffer.clear()
         self._restore_pending = True
 
     def restore_key(self) -> Tuple[Union[str, int], ...]:

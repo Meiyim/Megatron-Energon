@@ -63,6 +63,7 @@ class RepeatDataset(BaseWrapperDataset[T_sample, T_sample], Generic[T_sample]):
 
         # The dataset length is the size for the current rank. Need to divide by the number of workers
         ds_len = self.dataset.len_worker()
+        consecutive_empty = 0
 
         while self.repeats is None or self._repetition < self.repeats:
             if self.repeats is not None and self._repetition == math.floor(self.repeats):
@@ -75,12 +76,24 @@ class RepeatDataset(BaseWrapperDataset[T_sample, T_sample], Generic[T_sample]):
             else:
                 stop_after = None
 
+            yielded_any = False
             for sample in self.dataset:
+                yielded_any = True
                 self._index += 1
                 add_sample_restore_key(sample, self._repetition, src=self)
                 yield sample
                 if stop_after is not None and self._index >= stop_after:
                     break
+
+            if not yielded_any:
+                consecutive_empty += 1
+                if consecutive_empty >= 2:
+                    # Two consecutive full passes yielded 0 samples (e.g. every sample in
+                    # this worker's slice was skipped). Break instead of spinning forever.
+                    # Allowing 1 empty pass preserves resuming right at an inner epoch boundary.
+                    break
+            else:
+                consecutive_empty = 0
 
             if self.worker_config.should_log(level=2):
                 self.worker_config.worker_log(
@@ -97,9 +110,10 @@ class RepeatDataset(BaseWrapperDataset[T_sample, T_sample], Generic[T_sample]):
 
         if self.restart:
             self._repetition = 0
+            self._index = 0
         else:
             # No more repeats
-            self._repetition = math.ceil(self.repeats)
+            self._repetition = math.ceil(self.repeats) if self.repeats is not None else self._repetition
 
     def restore_sample(self, restore_key: Tuple[Union[str, int, tuple], ...]) -> T_sample:
         id, repetition = restore_key[:2]

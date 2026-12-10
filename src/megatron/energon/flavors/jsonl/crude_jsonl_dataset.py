@@ -110,7 +110,12 @@ class CrudeJsonlDatasetFactory(
             assert p.size() == IJsonlIndexReader.size(p), (
                 f"The index of the jsonl file {p} does not match the file. Regenerate the index."
             )
-        self._len = sum(self._shard_counts)
+        total_len = sum(self._shard_counts)
+        if self.subset is not None:
+            start, end = self.subset.compute_subset(total_len)
+            self._len = max(0, end - start)
+        else:
+            self._len = total_len
 
     def __len__(self) -> int:
         return self._len
@@ -228,7 +233,7 @@ class DefaultCrudeJsonlDatasetFactory(CrudeJsonlDatasetFactory):
         self.subflavors = subflavors
 
     def _load_sample(self, sample: FilteredSample) -> CrudeSample:
-        sample["__subflavors__"] = self.subflavors
+        sample["__subflavors__"] = dict(self.subflavors) if self.subflavors is not None else None
 
         # Instead of using a decoder, we just load the json here, as we know it's json.
         sample["json"] = json.loads(sample["json"])
