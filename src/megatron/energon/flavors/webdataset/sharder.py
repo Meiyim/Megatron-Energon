@@ -362,6 +362,72 @@ class Sharder:
         )
 
     @classmethod
+    def shard_workers_per_shard(
+        cls,
+        shards: Sequence[ShardInfo],
+        worker_config: WorkerConfig,
+        *,
+        max_samples_per_sequence: Optional[int],
+        subset: Optional[DatasetSubset] = None,
+        rotation_offset: int = 0,
+    ) -> Sequence[Sequence[Tuple[int, int]]]:
+        """Stratified per-shard worker assignment for heterogeneous multi-file sources.
+
+        Unlike :meth:`shard_workers`, which slices the concatenated ``[0, total_samples)``
+        range contiguously across global workers (causing small/heterogeneous files in an
+        inline list to concentrate on a single rank), this method partitions *each* shard
+        independently across all global workers (advancing ``rotation_offset`` cumulatively
+        by each shard's sample count) and then sub-slices each worker's portion by
+        ``max_samples_per_sequence``.
+
+        Returns per-local-worker tuples of disjoint ``(start, end)`` global sample ranges.
+        Preserves exact 1.0 epoch, zero cross-worker overlap, and
+        ``world_size * num_workers`` invariance.
+        """
+        total_samples = sum(shard.count for shard in shards)
+        if subset is not None:
+            sub_start, sub_end = subset.compute_subset(total_samples)
+        else:
+            sub_start, sub_end = 0, total_samples
+
+        num_workers = max(1, worker_config.num_workers)
+        global_workers = num_workers * worker_config.world_size
+        worker_ranges: list[list[Tuple[int, int]]] = [[] for _ in range(num_workers)]
+
+        cum = 0
+        cur_rot = rotation_offset % global_workers
+        for shard in shards:
+            s_start = max(cum, sub_start)
+            s_end = min(cum + shard.count, sub_end)
+            cum += shard.count
+            if s_start >= s_end:
+                continue
+
+            local_offsets = cls.split_samples_to_workers(
+                s_start,
+                s_end,
+                worker_config,
+                rotation_offset=cur_rot,
+            )
+            cur_rot = (cur_rot + (s_end - s_start)) % global_workers
+            for w_idx in range(num_workers):
+                w_start = int(local_offsets[w_idx])
+                w_end = int(local_offsets[w_idx + 1])
+                if w_start >= w_end:
+                    continue
+                sub_starts = cls._split_shard(
+                    start_offset=w_start,
+                    end_offset=w_end,
+                    max_samples_per_sequence=max_samples_per_sequence,
+                )
+                sub_bounds = (*sub_starts, w_end)
+                for a, b in zip(sub_bounds[:-1], sub_bounds[1:]):
+                    if a < b:
+                        worker_ranges[w_idx].append((int(a), int(b)))
+
+        return tuple(tuple(r) for r in worker_ranges)
+
+    @classmethod
     def slice_workers(
         cls,
         total_samples: int,

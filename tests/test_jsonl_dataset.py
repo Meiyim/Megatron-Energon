@@ -560,6 +560,187 @@ class TestJsonlDataset(unittest.TestCase):
         assert len(Counter(train_order1)) == 10
         assert all(v == 5 for v in Counter(train_order1).values())
 
+    def test_multishard_stratified_per_file_distribution_and_resume(self):
+        """Multi-file JSONL source partitions EACH file across all global workers:
+        - small heterogeneous files spread evenly across every rank (no single-rank skew)
+        - exact 1.0 epoch (union = all samples, each seen once)
+        - world_size * num_workers invariance (4x2 == 2x4)
+        - save_state / restore_state mid-epoch resumes bit-identically
+        """
+        from megatron.energon import get_savable_loader
+
+        srcdir = self.dataset_path / "srcdir_stratified"
+        srcdir.mkdir()
+        self.create_text_test_dataset(srcdir / "00_big_a.jsonl", range(0, 100), range(0, 100))
+        self.create_text_test_dataset(srcdir / "01_small_mid.jsonl", range(1000, 1012), range(1000, 1012))
+        self.create_text_test_dataset(srcdir / "02_big_b.jsonl", range(2000, 2100), range(2000, 2100))
+        expected = set(range(0, 100)) | set(range(1000, 1012)) | set(range(2000, 2100))
+
+        seen_global = Counter()
+        per_rank_small = {}
+        for r in range(4):
+            wc = WorkerConfig(rank=r, world_size=4, num_workers=2, seed_offset=42)
+            ds = get_train_dataset(
+                srcdir,
+                worker_config=wc,
+                batch_size=1,
+                shuffle_buffer_size=None,
+                max_samples_per_sequence=10,
+                task_encoder=SimpleCookingTaskEncoder(),
+                repeat=False,
+            )
+            rank_ids = [int(i) for batch in get_loader(ds) for i in batch.idx]
+            for idx in rank_ids:
+                seen_global[idx] += 1
+            per_rank_small[r] = [i for i in rank_ids if 1000 <= i < 1012]
+            # Every rank must see samples from all 3 files (specifically 3 from 01_small_mid)
+            assert len(per_rank_small[r]) == 3, f"rank {r} got {per_rank_small[r]}"
+            assert any(0 <= i < 100 for i in rank_ids)
+            assert any(2000 <= i < 2100 for i in rank_ids)
+
+        assert set(seen_global) == expected
+        assert all(v == 1 for v in seen_global.values())
+
+        # world_size * num_workers invariance: (4, 2) global worker ranges == (2, 4)
+        from megatron.energon.epathlib import EPath
+        from megatron.energon.flavors.webdataset.sharder import Sharder
+        from megatron.energon.flavors.webdataset.structs import ShardInfo
+
+        shards = [
+            ShardInfo(name="a", path=EPath(str(srcdir / "00_big_a.jsonl")), count=100),
+            ShardInfo(name="b", path=EPath(str(srcdir / "01_small_mid.jsonl")), count=12),
+            ShardInfo(name="c", path=EPath(str(srcdir / "02_big_b.jsonl")), count=100),
+        ]
+        gw_4x2 = [
+            w
+            for r in range(4)
+            for w in Sharder.shard_workers_per_shard(
+                shards, WorkerConfig(rank=r, world_size=4, num_workers=2), max_samples_per_sequence=10
+            )
+        ]
+        gw_2x4 = [
+            w
+            for r in range(2)
+            for w in Sharder.shard_workers_per_shard(
+                shards, WorkerConfig(rank=r, world_size=2, num_workers=4), max_samples_per_sequence=10
+            )
+        ]
+        assert gw_4x2 == gw_2x4
+
+        # Exact mid-epoch save_state / restore_state determinism (num_workers=0)
+        wc0 = WorkerConfig(rank=0, world_size=4, num_workers=0, seed_offset=42)
+        ds_full = get_train_dataset(
+            srcdir,
+            worker_config=wc0,
+            batch_size=1,
+            shuffle_buffer_size=None,
+            max_samples_per_sequence=10,
+            task_encoder=SimpleCookingTaskEncoder(),
+            repeat=False,
+        )
+        full_seq = [int(i) for b in get_savable_loader(ds_full) for i in b.idx]
+        assert len(full_seq) == 53
+
+        ds_part = get_train_dataset(
+            srcdir,
+            worker_config=wc0,
+            batch_size=1,
+            shuffle_buffer_size=None,
+            max_samples_per_sequence=10,
+            task_encoder=SimpleCookingTaskEncoder(),
+            repeat=False,
+        )
+        loader1 = get_savable_loader(ds_part)
+        prefix = []
+        state = None
+        for step, b in enumerate(loader1):
+            prefix.extend(int(i) for i in b.idx)
+            if step == 19:
+                state = loader1.save_state_rank()
+                break
+        assert state is not None
+
+        ds_res = get_train_dataset(
+            srcdir,
+            worker_config=wc0,
+            batch_size=1,
+            shuffle_buffer_size=None,
+            max_samples_per_sequence=10,
+            task_encoder=SimpleCookingTaskEncoder(),
+            repeat=False,
+        )
+        loader2 = get_savable_loader(ds_res)
+        loader2.restore_state_rank(state)
+        suffix = [int(i) for b in loader2 for i in b.idx]
+        assert prefix + suffix == full_seq
+
+    def test_multishard_per_shard_remainder_balance_and_repeat_safety(self):
+        """P0-1 regression: cumulative remainder rotation avoids empty workers when shard.count < G,
+        and P1-6 regression: incompatible checkpoint restore raises ValueError instead of silent drift.
+        """
+        from megatron.energon.epathlib import EPath
+        from megatron.energon.flavors.webdataset.sample_loader import (
+            SliceState,
+            WebdatasetSampleLoaderDataset,
+        )
+        from megatron.energon.flavors.webdataset.sharder import Sharder
+        from megatron.energon.flavors.webdataset.structs import ShardInfo
+
+        # 4 files x 32 samples = 128 across G=64 -> every single worker must get exactly 2 samples
+        shards = [ShardInfo(name=f"f{i}.jsonl", path=EPath(f"/tmp/f{i}.jsonl"), count=32) for i in range(4)]
+        counts_8x8 = [
+            sum(e - s for s, e in wr)
+            for r in range(8)
+            for wr in Sharder.shard_workers_per_shard(
+                shards, WorkerConfig(rank=r, world_size=8, num_workers=8), max_samples_per_sequence=100
+            )
+        ]
+        assert counts_8x8 == [2] * 64, f"imbalanced 8x8: {counts_8x8}"
+
+        # 2 files x 4 samples = 8 across world_size=8, num_workers=0 with RepeatDataset(repeat=True)
+        srcdir = self.dataset_path / "srcdir_small_repeat"
+        srcdir.mkdir()
+        self.create_text_test_dataset(srcdir / "a.jsonl", range(0, 4), range(0, 4))
+        self.create_text_test_dataset(srcdir / "b.jsonl", range(10, 14), range(10, 14))
+        for r in range(8):
+            wc = WorkerConfig(rank=r, world_size=8, num_workers=0, seed_offset=42)
+            ds = get_train_dataset(
+                srcdir,
+                worker_config=wc,
+                batch_size=1,
+                shuffle_buffer_size=None,
+                max_samples_per_sequence=None,
+                task_encoder=SimpleCookingTaskEncoder(),
+                repeat=True,
+            )
+            first = next(iter(get_loader(ds)))
+            assert len(first.idx) == 1
+
+        # P1-6: restoring an out-of-bounds SliceState raises ValueError
+        wc_bad = WorkerConfig(rank=0, world_size=1, num_workers=0, seed_offset=42)
+        loader_ds = WebdatasetSampleLoaderDataset(
+            join_readers=[],
+            workers_sample_slice_offsets=[((0, 5),)],
+            worker_config=wc_bad,
+            shuffle_over_epochs=1,
+            parallel_slice_iters=1,
+        )
+        loader_ds._active_slice_state = [SliceState(index=9, current=100)]
+        loader_ds._pending_slices_offset = 1
+        loader_ds._pending_slice_indexes = []
+        with self.assertRaises(ValueError):
+            next(iter(loader_ds))
+
+        # P1-3: exact s_end boundary (current == 5 for range [0, 5)) and out-of-bounds pending_slice_indexes
+        loader_ds._active_slice_state = [SliceState(index=0, current=5)]
+        with self.assertRaises(ValueError):
+            next(iter(loader_ds))
+
+        loader_ds._active_slice_state = [SliceState(index=0, current=2)]
+        loader_ds._pending_slice_indexes = [9]
+        with self.assertRaises(ValueError):
+            next(iter(loader_ds))
+
 
 if __name__ == "__main__":
     unittest.main()

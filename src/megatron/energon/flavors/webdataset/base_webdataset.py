@@ -18,7 +18,9 @@ from megatron.energon.flavors.webdataset.metadata import WebdatasetMeta
 from megatron.energon.flavors.webdataset.prepare import WebdatasetPreparator
 from megatron.energon.flavors.webdataset.sample_loader import (
     RawSampleData,
+    SliceSpec,
     WebdatasetSampleLoaderDataset,
+    _normalize_slice_ranges,
 )
 from megatron.energon.flavors.webdataset.sharder import Sharder
 from megatron.energon.flavors.webdataset.structs import (
@@ -210,7 +212,10 @@ class BaseWebdatasetFactory(
 
 
 def _print_shard_slices(
-    worker_config: WorkerConfig, shards: List[ShardInfo], slice_offsets: Sequence[Sequence[int]], dataset_path: EPath
+    worker_config: WorkerConfig,
+    shards: List[ShardInfo],
+    slice_offsets: Sequence[SliceSpec],
+    dataset_path: EPath,
 ):
     shard_starts = np.cumsum([0] + [shard.count for shard in shards])
 
@@ -242,32 +247,34 @@ def _print_shard_slices(
             return f"{start_shard.name}[{start - shard_starts[start_shard_idx]}{start_str},]-{end_shard.name}[,{end - shard_starts[end_shard_idx]}{end_str}]"
 
     for worker_idx, sample_slice_offsets in enumerate(slice_offsets):
-        start_idx = sample_slice_offsets[0]
-        end_idx = sample_slice_offsets[-1]
+        pairs = _normalize_slice_ranges(sample_slice_offsets)
+        if not pairs:
+            print(
+                f"dataset={dataset_path}, rank={worker_config.rank}, worker={worker_idx}: "
+                "sample_range=empty in 0 slices, sum(count)=0"
+            )
+            continue
 
-        if len(sample_slice_offsets) > 6:
-            offset_str = f"{', '.join(str(o) for o in sample_slice_offsets[:3])} ...<{len(sample_slice_offsets) - 6}> {', '.join(str(o) for o in sample_slice_offsets[-3:])}"
-        else:
-            offset_str = ", ".join(str(o) for o in sample_slice_offsets)
-        if len(sample_slice_offsets) > 6:
+        start_idx = pairs[0][0]
+        end_idx = pairs[-1][1]
+        total_count = sum(e - s for s, e in pairs)
+        if len(pairs) > 6:
+            offset_str = (
+                f"{', '.join(f'{s}:{e}' for s, e in pairs[:3])} "
+                f"...<{len(pairs) - 6}> "
+                f"{', '.join(f'{s}:{e}' for s, e in pairs[-3:])}"
+            )
             slices_str = (
-                ", ".join(
-                    shard_range_info(start, end)
-                    for start, end in zip(sample_slice_offsets[:3], sample_slice_offsets[1:4])
-                )
-                + f" ...<{len(sample_slice_offsets) - 6}> "
-                + ", ".join(
-                    shard_range_info(start, end)
-                    for start, end in zip(sample_slice_offsets[-4:-1], sample_slice_offsets[-3:])
-                )
+                ", ".join(shard_range_info(s, e) for s, e in pairs[:3])
+                + f" ...<{len(pairs) - 6}> "
+                + ", ".join(shard_range_info(s, e) for s, e in pairs[-3:])
             )
         else:
-            slices_str = ", ".join(
-                shard_range_info(start, end)
-                for start, end in zip(sample_slice_offsets[:-1], sample_slice_offsets[1:])
-            )
+            offset_str = ", ".join(f"{s}:{e}" for s, e in pairs)
+            slices_str = ", ".join(shard_range_info(s, e) for s, e in pairs)
 
         print(
-            f"dataset={dataset_path}, rank={worker_config.rank}, worker={worker_idx}: sample_range=[{start_idx}, {end_idx}] in {len(sample_slice_offsets) - 1} slices, "
-            f"sum(count)={end_idx - start_idx}: indexes=[{offset_str}] slices=[{slices_str}]"
+            f"dataset={dataset_path}, rank={worker_config.rank}, worker={worker_idx}: "
+            f"sample_range=[{start_idx}, {end_idx}] in {len(pairs)} slices, "
+            f"sum(count)={total_count}: indexes=[{offset_str}] slices=[{slices_str}]"
         )

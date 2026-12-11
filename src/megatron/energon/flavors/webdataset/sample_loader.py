@@ -33,8 +33,23 @@ class SliceState:
 
     #: The slice index of this slice state
     index: int
-    #: The actual state: The global sample offset (`slice[index] <= offset < slice[index + 1]``)
+    #: The actual state: The global sample offset (`slice_ranges[index][0] <= offset < slice_ranges[index][1]`)
     current: int
+
+
+SliceSpec = Union[Sequence[int], Sequence[Tuple[int, int]]]
+
+
+def _normalize_slice_ranges(offsets: SliceSpec) -> Tuple[Tuple[int, int], ...]:
+    """Normalize either a 1D boundary list ``[o0, o1, ...]`` or explicit ``(start, end)`` pairs."""
+    if not offsets:
+        return ()
+    first = offsets[0]
+    if isinstance(first, (tuple, list)):
+        return tuple((int(s), int(e)) for s, e in offsets if int(s) < int(e))
+    return tuple(
+        (int(s), int(e)) for s, e in zip(offsets[:-1], offsets[1:]) if int(s) < int(e)
+    )
 
 
 class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
@@ -43,8 +58,8 @@ class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
     #: The readers for each joined dataset
     join_readers: Sequence[ITarReader]
 
-    #: The offsets of the slice slices to iterate over for the current worker
-    slice_offsets: Optional[Sequence[int]]
+    #: The normalized ``(start, end)`` sample ranges for the current worker
+    slice_ranges: Optional[Tuple[Tuple[int, int], ...]]
 
     # If = 1, every sample is seen exactly once per epoch. If > 1, samples
     # (or rather slice slices) are shuffled within this number of epochs (i.e. randomly
@@ -88,7 +103,7 @@ class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
     def __init__(
         self,
         join_readers: Sequence[ITarReader],
-        workers_sample_slice_offsets: Sequence[Sequence[int]],
+        workers_sample_slice_offsets: Sequence[SliceSpec],
         *,
         worker_config: WorkerConfig,
         shuffle_over_epochs: Optional[int] = None,
@@ -120,7 +135,11 @@ class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
         # Store the slices for all workers
         # The slices for the current worker, will have to be extracted from this list later
         self.workers_slice_offsets = workers_sample_slice_offsets
+        self.workers_slice_ranges: Tuple[Tuple[Tuple[int, int], ...], ...] = tuple(
+            _normalize_slice_ranges(o) for o in workers_sample_slice_offsets
+        )
         self.slice_offsets = None
+        self.slice_ranges = None
 
         self.reset_state_own()
 
@@ -140,8 +159,10 @@ class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
     def ensure_slice_offsets(self) -> None:
         self.worker_config.assert_worker()
 
-        if self.slice_offsets is None:
-            self.slice_offsets = self.workers_slice_offsets[self.worker_config.rank_worker_id()]
+        if self.slice_ranges is None:
+            w_id = self.worker_config.rank_worker_id()
+            self.slice_offsets = self.workers_slice_offsets[w_id]
+            self.slice_ranges = self.workers_slice_ranges[w_id]
 
     def _get_sample(self, index: int) -> RawSampleData:
         max_retries = 3
@@ -166,9 +187,9 @@ class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
 
     def _slices_once(self) -> List[int]:
         """Yields the indexes to slice offsets once. Possibly shuffles the list."""
-        assert self.slice_offsets is not None
+        assert self.slice_ranges is not None
 
-        num_slices = len(self.slice_offsets) - 1
+        num_slices = len(self.slice_ranges)
         slices_offset = self._pending_slices_offset
 
         if self.shuffle_over_epochs is None:
@@ -216,17 +237,17 @@ class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
         """Iterates the samples in a list of slices, possibly using multiple parallel iterators over
         the slices."""
 
-        assert self.slice_offsets is not None
+        assert self.slice_ranges is not None
 
         active_slice_probs = torch.zeros(self.parallel_slice_iters, dtype=torch.float32)
         active_slices = self._active_slice_state
         pending_slice_indexes = self._pending_slice_indexes
 
         def slice_at(idx: int) -> SliceState:
-            assert self.slice_offsets is not None
+            assert self.slice_ranges is not None
             return SliceState(
                 index=idx,
-                current=self.slice_offsets[idx],
+                current=self.slice_ranges[idx][0],
             )
 
         # Weight the slices by their size to get a more even distribution of samples
@@ -236,15 +257,31 @@ class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
                 # Need to restore the pending slices
                 pending_slice_indexes = self._slices_once()
             assert pending_slice_indexes is not None
+            if any(not (0 <= i < len(self.slice_ranges)) for i in pending_slice_indexes):
+                raise ValueError(
+                    "Cannot restore checkpoint: pending_slice_indexes out of bounds for current "
+                    f"slice_ranges (len={len(self.slice_ranges)}). "
+                    "Checkpoint was likely created with a different sharding layout."
+                )
 
             # Restore the state
             assert len(active_slices) == self.parallel_slice_iters
             for idx, slice_state in enumerate(active_slices):
                 if slice_state is not None:
-                    active_slice_probs[idx] = (
-                        self.slice_offsets[slice_state.index + 1]
-                        - self.slice_offsets[slice_state.index]
-                    )
+                    if not (0 <= slice_state.index < len(self.slice_ranges)):
+                        raise ValueError(
+                            f"Cannot restore checkpoint: slice index {slice_state.index} out of "
+                            f"bounds for current slice_ranges (len={len(self.slice_ranges)}). "
+                            "Checkpoint was likely created with a different sharding layout."
+                        )
+                    s_start, s_end = self.slice_ranges[slice_state.index]
+                    if not (s_start <= slice_state.current < s_end):
+                        raise ValueError(
+                            f"Cannot restore checkpoint: slice {slice_state.index} cursor "
+                            f"{slice_state.current} outside current range [{s_start}, {s_end}). "
+                            "Checkpoint was likely created with a different sharding layout."
+                        )
+                    active_slice_probs[idx] = s_end - s_start
 
             if self.worker_config.should_log(level=1):
                 self.worker_config.worker_log(
@@ -300,10 +337,8 @@ class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
                 slice_index = pending_slice_indexes.pop()
                 self._pending_slices_offset += 1
                 slice_state = slice_at(slice_index)
-                active_slice_probs[len(active_slices)] = (
-                    self.slice_offsets[slice_state.index + 1]
-                    - self.slice_offsets[slice_state.index]
-                )
+                s_start, s_end = self.slice_ranges[slice_state.index]
+                active_slice_probs[len(active_slices)] = s_end - s_start
                 active_slices.append(slice_state)
             # Fill up the slice iterators with None
             for _ in range(len(active_slices), self.parallel_slice_iters):
@@ -336,7 +371,7 @@ class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
             slice_state.current += 1
             self._sample_count += 1
             self._epoch_sample_count += 1
-            if slice_state.current >= self.slice_offsets[slice_state.index + 1]:
+            if slice_state.current >= self.slice_ranges[slice_state.index][1]:
                 # Iterator exhausted -> take next / remove from list
                 if len(pending_slice_indexes) > 0 or self.shuffle_over_epochs == -1:
                     if len(pending_slice_indexes) > 0:
@@ -346,13 +381,11 @@ class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
                         self._pending_slices_offset += 1
                     else:
                         # Randomly select a new slice directly (with replacement)
-                        num_slices = len(self.slice_offsets) - 1
+                        num_slices = len(self.slice_ranges)
                         next_idx = self._worker_rng.randbelow(num_slices)
                     next_slice_state = slice_at(next_idx)
-                    active_slice_probs[slice_idx] = (
-                        self.slice_offsets[next_slice_state.index + 1]
-                        - self.slice_offsets[next_slice_state.index]
-                    )
+                    s_start, s_end = self.slice_ranges[next_slice_state.index]
+                    active_slice_probs[slice_idx] = s_end - s_start
                     active_slices[slice_idx] = next_slice_state
                     # print(
                     #     f"Slice iter for {self.worker_config.rank}:{self.worker_config.rank_worker_id()} "
@@ -425,20 +458,19 @@ class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
         if worker_idx is None:
             self.worker_config.assert_worker()
             worker_idx = self.worker_config.rank_worker_id()
-        worker_slice_offsets = self.workers_slice_offsets[worker_idx]
-        return worker_slice_offsets[-1] - worker_slice_offsets[0]
+        return sum(e - s for s, e in self.workers_slice_ranges[worker_idx])
 
     def worker_has_samples(self) -> bool:
         self.worker_config.assert_worker()
         self.ensure_slice_offsets()
-        assert self.slice_offsets is not None
-        return len(self.slice_offsets) > 1
+        assert self.slice_ranges is not None
+        return len(self.slice_ranges) > 0
 
     def __iter__(self) -> Iterator[RawSampleData]:
         self.worker_config.assert_worker()
 
         self.ensure_slice_offsets()
-        assert self.slice_offsets is not None
+        assert self.slice_ranges is not None
 
         if self.worker_config.should_log(level=1):
             self.worker_config.worker_log(
@@ -452,7 +484,7 @@ class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
                 }
             )
 
-        if len(self.slice_offsets) <= 1:
+        if not self.slice_ranges:
             return
 
         yield from self._slices_iter()

@@ -140,7 +140,12 @@ class CrudeJsonlDatasetFactory(
             for p, count in zip(self.paths, self._shard_counts)
         ]
 
-        workers_sample_slice_offsets = self.shard_workers(
+        shard_fn = (
+            self.shard_workers_per_shard
+            if (self.is_multi_shard and len(virtual_shards) > 1)
+            else self.shard_workers
+        )
+        workers_sample_slice_offsets = shard_fn(
             virtual_shards,
             worker_config=self.worker_config,
             max_samples_per_sequence=self.max_samples_per_sequence,
